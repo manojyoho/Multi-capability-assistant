@@ -1,56 +1,112 @@
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+import json
 from pathlib import Path
 from io import BytesIO
-from docx import Document
+
 import fitz
 import chromadb
+import ollama
+
+from docx import Document
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer
-import json
 
 
-# Project folder paths
+# --------------------------------------------------
+# 1. PROJECT PATHS
+# --------------------------------------------------
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-REGISTRY_FILE = BASE_DIR / "documents.json"
-CHROMA_DIR = BASE_DIR / "chroma_db"
+DOCUMENTS_FILE = BASE_DIR / "documents.json"
+CHROMA_PATH = BASE_DIR / "chroma_db"
 
 
-# Create FastAPI application
+# --------------------------------------------------
+# 2. CREATE FASTAPI APP
+# --------------------------------------------------
+
 app = FastAPI(title="Multi Capability Assistant")
 
 
-# Load embedding model
+# --------------------------------------------------
+# 3. PYDANTIC MODELS
+# --------------------------------------------------
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1)
+    session_id: str = Field(min_length=1)
+
+
+class Source(BaseModel):
+    file: str
+    page: int | None
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    sources: list[Source]
+
+
+# --------------------------------------------------
+# 4. LOAD EMBEDDING MODEL
+# --------------------------------------------------
+
 embedding_model = SentenceTransformer(
     "sentence-transformers/all-MiniLM-L6-v2"
 )
 
 
-# Connect to ChromaDB
+# --------------------------------------------------
+# 5. CONNECT TO CHROMADB
+# --------------------------------------------------
+
 chroma_client = chromadb.PersistentClient(
-    path=str(CHROMA_DIR)
+    path=str(CHROMA_PATH)
 )
 
 collection = chroma_client.get_or_create_collection(
-    name="uploaded_documents"
+    name="uploaded_documents_v2",
+    metadata={"hnsw:space": "cosine"}
 )
 
 
-# Read document details
+# --------------------------------------------------
+# 6. CHAT MEMORY
+# --------------------------------------------------
+
+chat_memory = {}
+
+
+# --------------------------------------------------
+# 7. LOAD DOCUMENT DETAILS
+# --------------------------------------------------
+
 def load_documents():
 
-    with open(REGISTRY_FILE, "r", encoding="utf-8") as file:
-        return json.load(file)
+    if DOCUMENTS_FILE.exists():
+
+        with open(DOCUMENTS_FILE, "r") as file:
+            return json.load(file)
+
+    return []
 
 
-# Save document details
+# --------------------------------------------------
+# 8. SAVE DOCUMENT DETAILS
+# --------------------------------------------------
+
 def save_documents(documents):
 
-    with open(REGISTRY_FILE, "w", encoding="utf-8") as file:
+    with open(DOCUMENTS_FILE, "w") as file:
         json.dump(documents, file, indent=4)
 
 
-# Extract text from PDF
+# --------------------------------------------------
+# 9. EXTRACT PDF TEXT WITH PAGE NUMBERS
+# --------------------------------------------------
+
 def extract_pdf_text(file_bytes):
 
     pdf = fitz.open(
@@ -58,30 +114,42 @@ def extract_pdf_text(file_bytes):
         filetype="pdf"
     )
 
-    text = ""
+    pages = []
 
-    for page in pdf:
-        text += page.get_text() + "\n"
+    for page_number, page in enumerate(pdf, start=1):
+
+        text = page.get_text()
+
+        pages.append({
+            "page": page_number,
+            "text": text
+        })
 
     pdf.close()
 
-    return text
+    return pages
 
 
-# Extract text from Word document
-def extract_word_text(file_bytes):
+# --------------------------------------------------
+# 10. EXTRACT WORD DOCUMENT TEXT
+# --------------------------------------------------
 
-    word_file = Document(BytesIO(file_bytes))
+def extract_docx_text(file_bytes):
+
+    document = Document(BytesIO(file_bytes))
 
     text = ""
 
-    for paragraph in word_file.paragraphs:
+    for paragraph in document.paragraphs:
         text += paragraph.text + "\n"
 
     return text
 
 
-# Split text into smaller chunks
+# --------------------------------------------------
+# 11. CREATE TEXT CHUNKS
+# --------------------------------------------------
+
 def create_chunks(text, chunk_size=512, overlap=50):
 
     chunks = []
@@ -102,95 +170,144 @@ def create_chunks(text, chunk_size=512, overlap=50):
     return chunks
 
 
-# Generate document ID
-def generate_document_id(documents):
+# --------------------------------------------------
+# 12. CREATE PDF CHUNKS WITH PAGE NUMBERS
+# --------------------------------------------------
 
-    number = len(documents) + 1
+def create_pdf_chunks(pages):
 
-    return f"d{number}"
+    chunks = []
+
+    for page in pages:
+
+        page_number = page["page"]
+
+        page_text = page["text"]
+
+        page_chunks = create_chunks(page_text)
+
+        for chunk in page_chunks:
+
+            chunks.append({
+                "text": chunk,
+                "page": page_number
+            })
+
+    return chunks
 
 
-# Upload document API
-@app.post("/documents", status_code=201)
-def upload_document(file: UploadFile = File(...)):
+# --------------------------------------------------
+# 13. GENERATE DOCUMENT ID
+# --------------------------------------------------
 
-    filename = file.filename or ""
+def generate_document_id():
 
-    extension = Path(filename).suffix.lower()
+    documents = load_documents()
 
-    # Accept only PDF and DOCX files
-    if extension not in [".pdf", ".docx"]:
+    document_id = f"d{len(documents) + 1}"
+
+    return document_id
+
+
+# --------------------------------------------------
+# 14. UPLOAD DOCUMENT API
+# --------------------------------------------------
+
+@app.post("/documents")
+async def upload_document(file: UploadFile = File(...)):
+
+    filename = file.filename
+
+    if not filename:
+        raise HTTPException(
+            status_code=400,
+            detail="File name is missing"
+        )
+
+    file_extension = Path(filename).suffix.lower()
+
+    if file_extension not in [".pdf", ".docx"]:
+
         raise HTTPException(
             status_code=415,
             detail="Only PDF and DOCX files are supported"
         )
 
-    # Read uploaded file
-    file_bytes = file.file.read()
+    file_bytes = await file.read()
 
-    if not file_bytes:
+    # Extract text and create chunks
+    if file_extension == ".pdf":
+
+        pages = extract_pdf_text(file_bytes)
+
+        chunks = create_pdf_chunks(pages)
+
+    else:
+
+        text = extract_docx_text(file_bytes)
+
+        docx_chunks = create_chunks(text)
+
+        chunks = [
+            {
+                "text": chunk,
+                "page": None
+            }
+            for chunk in docx_chunks
+        ]
+
+    if not chunks:
+
         raise HTTPException(
             status_code=400,
-            detail="Uploaded file is empty"
+            detail="No text found in the uploaded document"
         )
 
-    # Extract document text
-    try:
+    document_id = generate_document_id()
 
-        if extension == ".pdf":
-            text = extract_pdf_text(file_bytes)
+    # Get chunk text
+    chunk_texts = [
+        chunk["text"] for chunk in chunks
+    ]
 
-        else:
-            text = extract_word_text(file_bytes)
+    # Create embeddings
+    embeddings = embedding_model.encode(
+        chunk_texts
+    ).tolist()
 
-    except Exception:
-        raise HTTPException(
-            status_code=400,
-            detail="Could not read the uploaded document"
-        )
+    # Create metadata
+    metadatas = []
 
-    if not text.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="No readable text found in the document"
-        )
+    for chunk in chunks:
 
-    # Create text chunks
-    chunks = create_chunks(text)
+        page_number = chunk["page"]
 
-    # Generate embeddings
-    embeddings = embedding_model.encode(chunks).tolist()
+        if page_number is None:
+            page_number = -1
 
-    # Read existing documents
-    documents = load_documents()
+        metadatas.append({
+            "document_id": document_id,
+            "file_name": filename,
+            "page": page_number
+        })
 
-    # Generate document ID
-    document_id = generate_document_id(documents)
-
-    # Create unique IDs for chunks
+    # Create unique chunk IDs
     chunk_ids = [
         f"{document_id}_chunk_{i}"
         for i in range(len(chunks))
     ]
 
-    # Add metadata to each chunk
-    metadatas = [
-        {
-            "document_id": document_id,
-            "file_name": filename
-        }
-        for _ in chunks
-    ]
-
     # Store chunks in ChromaDB
     collection.add(
         ids=chunk_ids,
-        documents=chunks,
+        documents=chunk_texts,
         embeddings=embeddings,
         metadatas=metadatas
     )
 
     # Save document information
+    documents = load_documents()
+
     documents.append({
         "id": document_id,
         "name": filename
@@ -198,17 +315,294 @@ def upload_document(file: UploadFile = File(...)):
 
     save_documents(documents)
 
-    # Return upload result
     return {
         "id": document_id,
         "chunks": len(chunks)
     }
 
 
-# List uploaded documents API
+# --------------------------------------------------
+# 15. GET DOCUMENTS API
+# --------------------------------------------------
+
 @app.get("/documents")
-def list_documents():
+def get_documents():
 
-    documents = load_documents()
+    return load_documents()
 
-    return documents
+
+# --------------------------------------------------
+# 16. RETRIEVE RELEVANT DOCUMENT CHUNKS
+# --------------------------------------------------
+
+def retrieve_documents(question):
+
+    total_chunks = collection.count()
+
+    if total_chunks == 0:
+        return []
+
+    # Convert question into embedding
+    question_embedding = embedding_model.encode(
+        [question]
+    ).tolist()
+
+    # Retrieve the three closest chunks
+    results = collection.query(
+        query_embeddings=question_embedding,
+        n_results=min(3, total_chunks),
+        include=[
+            "documents",
+            "metadatas",
+            "distances"
+        ]
+    )
+
+    retrieved_chunks = []
+
+    if results["documents"] and results["documents"][0]:
+
+        for i, chunk in enumerate(results["documents"][0]):
+
+            metadata = results["metadatas"][0][i]
+
+            distance = results["distances"][0][i]
+
+            # Keep relevant chunks
+            if distance <= 0.65:
+
+                page_number = metadata.get("page", -1)
+
+                if page_number == -1:
+                    page_number = None
+
+                retrieved_chunks.append({
+                    "text": chunk,
+                    "file": metadata["file_name"],
+                    "page": page_number
+                })
+
+    return retrieved_chunks
+
+
+# --------------------------------------------------
+# 17. REWRITE FOLLOW-UP QUESTIONS
+# --------------------------------------------------
+
+def rewrite_followup_question(question, history):
+
+    # If there is no previous conversation,
+    # use the original question
+    if not history:
+        return question
+
+    conversation_text = ""
+
+    for message in history:
+
+        conversation_text += (
+            message["role"] + ": " +
+            message["content"] + "\n"
+        )
+
+    prompt = f"""
+You are a question rewriting assistant.
+
+Use the conversation history to understand
+the latest question.
+
+Rewrite the latest question as a complete,
+standalone question.
+
+Do not answer the question.
+Do not add new facts.
+Return only the rewritten question.
+
+Conversation history:
+{conversation_text}
+
+Latest question:
+{question}
+"""
+
+    try:
+
+        response = ollama.chat(
+            model="qwen2.5:3b",
+            messages=[
+                {
+                    "role": "user",
+                    "content": prompt
+                }
+            ]
+        )
+
+        rewritten_question = (
+            response["message"]["content"].strip()
+        )
+
+        if rewritten_question:
+            return rewritten_question
+
+    except Exception:
+        pass
+
+    # If rewriting fails, use the original question
+    return question
+
+
+# --------------------------------------------------
+# 18. CHAT API
+# --------------------------------------------------
+
+@app.post("/chat", response_model=ChatResponse)
+def chat(request: ChatRequest):
+
+    question = request.message.strip()
+
+    session_id = request.session_id.strip()
+
+    if not question or not session_id:
+
+        raise HTTPException(
+            status_code=422,
+            detail="Message and session ID cannot be empty"
+        )
+
+    # Get previous conversation history
+    history = chat_memory.get(session_id, [])
+
+    # Keep the previous five messages
+    previous_messages = history[-5:]
+
+    # Rewrite the question using previous history
+    search_question = rewrite_followup_question(
+        question,
+        previous_messages
+    )
+
+    # Retrieve documents using the rewritten question
+    retrieved_chunks = retrieve_documents(
+        search_question
+    )
+
+    # Return I don't know if no relevant information exists
+    if not retrieved_chunks:
+
+        answer = "I don't know"
+
+        history.append({
+            "role": "user",
+            "content": question
+        })
+
+        history.append({
+            "role": "assistant",
+            "content": answer
+        })
+
+        chat_memory[session_id] = history[-5:]
+
+        return {
+            "answer": answer,
+            "sources": []
+        }
+
+    # Prepare document context
+    context = ""
+
+    for chunk in retrieved_chunks:
+
+        context += (
+            f"\nSource: {chunk['file']}\n"
+            f"Page: {chunk['page'] if chunk['page'] is not None else 'N/A'}\n"
+            f"Content: {chunk['text']}\n"
+        )
+
+    # Create system prompt
+    system_prompt = f"""
+You are a helpful document question-answering assistant.
+
+Answer the user's question using only the information
+provided in the document context below.
+
+Document context:
+
+{context}
+
+Rules:
+
+1. Use only the provided document information.
+2. Do not invent facts or information.
+3. If the answer is not available in the context,
+   reply exactly: I don't know.
+4. Give a clear and simple answer.
+5. Conversation history can help understand follow-up
+   questions, but document context is the source of facts.
+"""
+
+    # Prepare messages for Ollama
+    messages = [
+        {
+            "role": "system",
+            "content": system_prompt
+        }
+    ]
+
+    # Add previous conversation messages
+    messages.extend(previous_messages)
+
+    # Add current question
+    messages.append({
+        "role": "user",
+        "content": question
+    })
+
+    # Generate answer using Ollama
+    try:
+
+        response = ollama.chat(
+            model="qwen2.5:3b",
+            messages=messages
+        )
+
+        answer = response["message"]["content"].strip()
+
+    except Exception:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Could not connect to Ollama. Check that Ollama is running."
+        )
+
+    # Save current conversation
+    history.append({
+        "role": "user",
+        "content": question
+    })
+
+    history.append({
+        "role": "assistant",
+        "content": answer
+    })
+
+    # Keep only the last five messages
+    chat_memory[session_id] = history[-5:]
+
+    # Prepare source information
+    sources = []
+
+    for chunk in retrieved_chunks:
+
+        source = {
+            "file": chunk["file"],
+            "page": chunk["page"]
+        }
+
+        if source not in sources:
+            sources.append(source)
+
+    return {
+        "answer": answer,
+        "sources": sources
+    }
