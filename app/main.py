@@ -1,4 +1,6 @@
-
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import json
 from pathlib import Path
 from io import BytesIO
@@ -452,22 +454,315 @@ Latest question:
 
 
 # --------------------------------------------------
+# MOCK CRM API
+# --------------------------------------------------
+
+customers = {
+    1: {
+        "name": "Arun",
+        "plan": "Basic",
+        "email": "arun@example.com",
+        "city": "Chennai"
+    },
+    2: {
+        "name": "Priya",
+        "plan": "Premium",
+        "email": "priya@example.com",
+        "city": "Bangalore"
+    },
+    3: {
+        "name": "Rahul",
+        "plan": "Standard",
+        "email": "rahul@example.com",
+        "city": "Mumbai"
+    },
+    4: {
+        "name": "Divya",
+        "plan": "Gold",
+        "email": "divya@example.com",
+        "city": "Chennai"
+    },
+    5: {
+        "name": "Karthik",
+        "plan": "Basic",
+        "email": "karthik@example.com",
+        "city": "Hyderabad"
+    }
+}
+
+
+@app.get("/customers/{customer_id}")
+def get_customer(customer_id: int):
+
+    if customer_id not in customers:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Customer not found"
+        )
+
+    return {
+        "customer_id": customer_id,
+        **customers[customer_id]
+    }
+
+
+# --------------------------------------------------
+# CREATE REQUEST SESSION WITH RETRIES
+# --------------------------------------------------
+
+crm_session = requests.Session()
+
+retry_strategy = Retry(
+    total=3,
+    backoff_factor=1,
+    status_forcelist=[500, 502, 503, 504],
+    allowed_methods=["GET"]
+)
+
+adapter = HTTPAdapter(max_retries=retry_strategy)
+
+crm_session.mount("http://", adapter)
+crm_session.mount("https://", adapter)
+
+
+# --------------------------------------------------
+# CRM TOOL FUNCTION
+# --------------------------------------------------
+
+def get_customer_details(customer_id):
+
+    crm_url = (
+        f"http://127.0.0.1:8000/customers/{customer_id}"
+    )
+
+    try:
+
+        response = crm_session.get(
+            crm_url,
+            timeout=5
+        )
+
+        if response.status_code == 404:
+            return {
+                "error": "Customer not found. Check the customer ID."
+            }
+
+        response.raise_for_status()
+
+        return response.json()
+
+    except requests.exceptions.Timeout:
+
+        return {
+            "error": "CRM request timed out. Please try again later."
+        }
+
+    except requests.exceptions.RequestException:
+
+        return {
+            "error": "CRM service is unavailable. Please try again later."
+        }
+
+
+# --------------------------------------------------
+# TOOL DEFINITION FOR OLLAMA
+# --------------------------------------------------
+
+crm_tool = {
+    "type": "function",
+    "function": {
+        "name": "get_customer_details",
+        "description": "Get customer details from the CRM using customer ID.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "customer_id": {
+                    "type": "integer",
+                    "description": "The ID of the customer"
+                }
+            },
+            "required": ["customer_id"]
+        }
+    }
+}
+
+
+# --------------------------------------------------
 # 18. CHAT API
+# --------------------------------------------------
+
+
+# --------------------------------------------------
+# CHAT API WITH DOCUMENTS AND CRM TOOL
 # --------------------------------------------------
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest):
 
     question = request.message.strip()
-
     session_id = request.session_id.strip()
 
     if not question or not session_id:
-
         raise HTTPException(
             status_code=422,
             detail="Message and session ID cannot be empty"
         )
+
+    # Get previous conversation history
+    history = chat_memory.get(session_id, [])
+    previous_messages = history[-5:]
+
+    # Rewrite follow-up question
+    search_question = rewrite_followup_question(
+        question,
+        previous_messages
+    )
+
+    # Search uploaded documents
+    retrieved_chunks = retrieve_documents(search_question)
+
+    # Prepare document context
+    context = ""
+
+    for chunk in retrieved_chunks:
+        context += (
+            f"\nSource: {chunk['file']}\n"
+            f"Page: {chunk['page'] if chunk['page'] is not None else 'N/A'}\n"
+            f"Content: {chunk['text']}\n"
+        )
+
+    # System instructions
+    system_prompt = f"""
+You are a helpful assistant connected to two sources:
+
+1. Company documents
+2. A customer CRM system
+
+Rules:
+
+1. If the user asks about a customer, customer ID,
+   customer name, plan, email or city, use the
+   get_customer_details tool.
+
+2. Do not invent customer information.
+
+3. If the CRM tool returns an error, explain the
+   error clearly to the user.
+
+4. For questions about company documents, answer
+   only using the document context below.
+
+5. If the document context does not contain the
+   answer, reply exactly: I don't know.
+
+6. Do not invent facts.
+
+Document context:
+
+{context}
+"""
+
+    # Prepare messages
+    messages = [
+        {
+            "role": "system",
+            "content": system_prompt
+        }
+    ]
+
+    messages.extend(previous_messages)
+
+    messages.append({
+        "role": "user",
+        "content": question
+    })
+
+    try:
+
+        # Ask Ollama whether it needs to call a tool
+        response = ollama.chat(
+            model="qwen2.5:3b",
+            messages=messages,
+            tools=[crm_tool]
+        )
+
+        # Check whether the model requested a tool
+        if response.message.tool_calls:
+
+            # Add assistant tool call to conversation
+            messages.append(response.message)
+
+            for tool_call in response.message.tool_calls:
+
+                tool_name = tool_call.function.name
+                arguments = tool_call.function.arguments
+
+                if tool_name == "get_customer_details":
+
+                    customer_id = arguments["customer_id"]
+
+                    # Execute CRM tool
+                    tool_result = get_customer_details(
+                        customer_id
+                    )
+
+                    # Send tool result back to Ollama
+                    messages.append({
+                        "role": "tool",
+                        "content": json.dumps(tool_result),
+                        "tool_name": tool_name
+                    })
+
+            # Ask Ollama to prepare the final answer
+            response = ollama.chat(
+                model="qwen2.5:3b",
+                messages=messages,
+                tools=[crm_tool]
+            )
+
+        answer = response.message.content.strip()
+
+        # Save conversation history
+        history.append({
+            "role": "user",
+            "content": question
+        })
+
+        history.append({
+            "role": "assistant",
+            "content": answer
+        })
+
+        chat_memory[session_id] = history[-5:]
+
+        # Prepare source list
+        sources = []
+
+        for chunk in retrieved_chunks:
+
+            source = {
+                "file": chunk["file"],
+                "page": chunk["page"]
+            }
+
+            if source not in sources:
+                sources.append(source)
+
+        return {
+            "answer": answer,
+            "sources": sources
+        }
+
+    except Exception as error:
+
+        print("Chat error:", error)
+
+        raise HTTPException(
+            status_code=503,
+            detail="Could not process the chat request. Check Ollama and CRM."
+        )
+
 
     # Get previous conversation history
     history = chat_memory.get(session_id, [])
