@@ -14,23 +14,26 @@ from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from docx import Document
+
 from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer
 
 
 # --------------------------------------------------
-# 1. ENVIRONMENT SETTINGS
+# 1. LOAD ENVIRONMENT VARIABLES
 # --------------------------------------------------
-
-load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+load_dotenv(BASE_DIR / ".env")
+
 DOCUMENTS_FILE = BASE_DIR / "documents.json"
 CHROMA_PATH = BASE_DIR / "chroma_db"
-
-MODEL_NAME = "qwen2.5:3b"
+FRONTEND_PATH = BASE_DIR / "frontend"
 
 
 # --------------------------------------------------
@@ -39,14 +42,64 @@ MODEL_NAME = "qwen2.5:3b"
 
 app = FastAPI(title="Multi Capability Assistant")
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://127.0.0.1:5500",
+        "http://localhost:5500",
+        "http://127.0.0.1:3000",
+        "http://localhost:3000"
+    ],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"]
+)
+
+# Serve the frontend page
+if FRONTEND_PATH.exists():
+
+    app.mount(
+        "/static",
+        StaticFiles(directory=str(FRONTEND_PATH)),
+        name="static"
+    )
+
+    @app.get("/")
+    def home():
+        return FileResponse(FRONTEND_PATH / "index.html")
+
 
 # --------------------------------------------------
-# 3. DATABASE CONNECTION
+# 3. PYDANTIC MODELS
+# --------------------------------------------------
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1)
+    session_id: str = Field(min_length=1)
+
+
+class Source(BaseModel):
+    file: str
+    page: int | None
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    sources: list[Source]
+
+
+class EmailDraftRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    tone: str = "formal"
+
+
+# --------------------------------------------------
+# 4. POSTGRESQL CONNECTION
 # --------------------------------------------------
 
 def get_db_connection():
 
-    return psycopg2.connect(
+    connection = psycopg2.connect(
         host=os.getenv("DB_HOST"),
         port=os.getenv("DB_PORT"),
         database=os.getenv("DB_NAME"),
@@ -54,20 +107,19 @@ def get_db_connection():
         password=os.getenv("DB_PASSWORD")
     )
 
+    return connection
+
 
 # --------------------------------------------------
-# 4. DATABASE TOOL 1: GET ORDER STATUS
+# 5. GET ORDER STATUS
 # --------------------------------------------------
 
 def get_order_status(order_id):
 
-    connection = None
-    cursor = None
+    connection = get_db_connection()
+    cursor = connection.cursor()
 
     try:
-
-        connection = get_db_connection()
-        cursor = connection.cursor()
 
         query = """
             SELECT id, customer_id, status,
@@ -92,37 +144,25 @@ def get_order_status(order_id):
             "delivery_status": order[4]
         }
 
-    except psycopg2.Error:
-        return {
-            "error": "Could not retrieve order information from the database."
-        }
-
     finally:
-
-        if cursor:
-            cursor.close()
-
-        if connection:
-            connection.close()
+        cursor.close()
+        connection.close()
 
 
 # --------------------------------------------------
-# 5. DATABASE TOOL 2: GET CUSTOMER ORDERS
+# 6. GET CUSTOMER ORDERS
 # --------------------------------------------------
 
 def get_customer_orders(customer_id):
 
-    connection = None
-    cursor = None
+    connection = get_db_connection()
+    cursor = connection.cursor()
 
     try:
 
-        connection = get_db_connection()
-        cursor = connection.cursor()
-
         query = """
-            SELECT id, ordered_at, amount, status,
-                   shipped_date, delivery_status
+            SELECT id, ordered_at, amount,
+                   status, shipped_date, delivery_status
             FROM orders
             WHERE customer_id = %s
             ORDER BY ordered_at DESC
@@ -142,97 +182,57 @@ def get_customer_orders(customer_id):
 
             result.append({
                 "order_id": order[0],
-                "ordered_at": str(order[1]),
-                "amount": float(order[2]),
+                "ordered_at": str(order[1]) if order[1] else None,
+                "amount": float(order[2]) if order[2] is not None else None,
                 "status": order[3],
                 "shipped_date": str(order[4]) if order[4] else None,
                 "delivery_status": order[5]
             })
 
-        return result
-
-    except psycopg2.Error:
         return {
-            "error": "Could not retrieve customer orders from the database."
+            "customer_id": customer_id,
+            "orders": result
         }
 
     finally:
-
-        if cursor:
-            cursor.close()
-
-        if connection:
-            connection.close()
+        cursor.close()
+        connection.close()
 
 
 # --------------------------------------------------
-# 6. PYDANTIC MODELS
-# --------------------------------------------------
-
-class ChatRequest(BaseModel):
-    message: str = Field(min_length=1)
-    session_id: str = Field(min_length=1)
-
-
-class Source(BaseModel):
-    file: str
-    page: int | None
-
-
-class ChatResponse(BaseModel):
-    answer: str
-    sources: list[Source]
-
-
-# --------------------------------------------------
-# 7. LOAD EMBEDDING MODEL
-# --------------------------------------------------
-
-embedding_model = SentenceTransformer(
-    "sentence-transformers/all-MiniLM-L6-v2"
-)
-
-
-# --------------------------------------------------
-# 8. CONNECT TO CHROMADB
-# --------------------------------------------------
-
-chroma_client = chromadb.PersistentClient(
-    path=str(CHROMA_PATH)
-)
-
-collection = chroma_client.get_or_create_collection(
-    name="uploaded_documents_v2",
-    metadata={"hnsw:space": "cosine"}
-)
-
-
-# --------------------------------------------------
-# 9. CHAT MEMORY
+# 7. PYDANTIC CHAT MEMORY
 # --------------------------------------------------
 
 chat_memory = {}
 
 
 # --------------------------------------------------
-# 10. DOCUMENT FUNCTIONS
+# 8. LOAD DOCUMENT DETAILS
 # --------------------------------------------------
 
 def load_documents():
 
     if DOCUMENTS_FILE.exists():
 
-        with open(DOCUMENTS_FILE, "r") as file:
+        with open(DOCUMENTS_FILE, "r", encoding="utf-8") as file:
             return json.load(file)
 
     return []
 
 
+# --------------------------------------------------
+# 9. SAVE DOCUMENT DETAILS
+# --------------------------------------------------
+
 def save_documents(documents):
 
-    with open(DOCUMENTS_FILE, "w") as file:
+    with open(DOCUMENTS_FILE, "w", encoding="utf-8") as file:
         json.dump(documents, file, indent=4)
 
+
+# --------------------------------------------------
+# 10. EXTRACT PDF TEXT
+# --------------------------------------------------
 
 def extract_pdf_text(file_bytes):
 
@@ -245,15 +245,21 @@ def extract_pdf_text(file_bytes):
 
     for page_number, page in enumerate(pdf, start=1):
 
+        text = page.get_text()
+
         pages.append({
             "page": page_number,
-            "text": page.get_text()
+            "text": text
         })
 
     pdf.close()
 
     return pages
 
+
+# --------------------------------------------------
+# 11. EXTRACT WORD DOCUMENT TEXT
+# --------------------------------------------------
 
 def extract_docx_text(file_bytes):
 
@@ -267,14 +273,20 @@ def extract_docx_text(file_bytes):
     return text
 
 
+# --------------------------------------------------
+# 12. CREATE TEXT CHUNKS
+# --------------------------------------------------
+
 def create_chunks(text, chunk_size=512, overlap=50):
 
     chunks = []
+
     start = 0
 
     while start < len(text):
 
         end = start + chunk_size
+
         chunk = text[start:end].strip()
 
         if chunk:
@@ -285,33 +297,69 @@ def create_chunks(text, chunk_size=512, overlap=50):
     return chunks
 
 
+# --------------------------------------------------
+# 13. CREATE PDF CHUNKS WITH PAGE NUMBERS
+# --------------------------------------------------
+
 def create_pdf_chunks(pages):
 
     chunks = []
 
     for page in pages:
 
-        page_chunks = create_chunks(page["text"])
+        page_number = page["page"]
+        page_text = page["text"]
+
+        page_chunks = create_chunks(page_text)
 
         for chunk in page_chunks:
 
             chunks.append({
                 "text": chunk,
-                "page": page["page"]
+                "page": page_number
             })
 
     return chunks
 
 
+# --------------------------------------------------
+# 14. GENERATE DOCUMENT ID
+# --------------------------------------------------
+
 def generate_document_id():
 
     documents = load_documents()
 
-    return f"d{len(documents) + 1}"
+    document_id = f"d{len(documents) + 1}"
+
+    return document_id
 
 
 # --------------------------------------------------
-# 11. UPLOAD DOCUMENT API
+# 15. LOAD EMBEDDING MODEL
+# --------------------------------------------------
+
+embedding_model = SentenceTransformer(
+    "sentence-transformers/all-MiniLM-L6-v2"
+)
+
+
+# --------------------------------------------------
+# 16. CONNECT TO CHROMADB
+# --------------------------------------------------
+
+chroma_client = chromadb.PersistentClient(
+    path=str(CHROMA_PATH)
+)
+
+collection = chroma_client.get_or_create_collection(
+    name="uploaded_documents_v2",
+    metadata={"hnsw:space": "cosine"}
+)
+
+
+# --------------------------------------------------
+# 17. UPLOAD DOCUMENT API
 # --------------------------------------------------
 
 @app.post("/documents")
@@ -325,10 +373,9 @@ async def upload_document(file: UploadFile = File(...)):
             detail="File name is missing"
         )
 
-    extension = Path(filename).suffix.lower()
+    file_extension = Path(filename).suffix.lower()
 
-    if extension not in [".pdf", ".docx"]:
-
+    if file_extension not in [".pdf", ".docx"]:
         raise HTTPException(
             status_code=415,
             detail="Only PDF and DOCX files are supported"
@@ -336,7 +383,7 @@ async def upload_document(file: UploadFile = File(...)):
 
     file_bytes = await file.read()
 
-    if extension == ".pdf":
+    if file_extension == ".pdf":
 
         pages = extract_pdf_text(file_bytes)
         chunks = create_pdf_chunks(pages)
@@ -347,12 +394,14 @@ async def upload_document(file: UploadFile = File(...)):
         docx_chunks = create_chunks(text)
 
         chunks = [
-            {"text": chunk, "page": None}
+            {
+                "text": chunk,
+                "page": None
+            }
             for chunk in docx_chunks
         ]
 
     if not chunks:
-
         raise HTTPException(
             status_code=400,
             detail="No text found in the uploaded document"
@@ -411,7 +460,7 @@ async def upload_document(file: UploadFile = File(...)):
 
 
 # --------------------------------------------------
-# 12. GET DOCUMENTS API
+# 18. GET DOCUMENTS API
 # --------------------------------------------------
 
 @app.get("/documents")
@@ -421,12 +470,14 @@ def get_documents():
 
 
 # --------------------------------------------------
-# 13. RETRIEVE DOCUMENT CHUNKS
+# 19. RETRIEVE DOCUMENT CHUNKS
 # --------------------------------------------------
+
 
 def retrieve_documents(question):
 
     total_chunks = collection.count()
+    print("Total chunks in ChromaDB:", total_chunks)
 
     if total_chunks == 0:
         return []
@@ -437,7 +488,7 @@ def retrieve_documents(question):
 
     results = collection.query(
         query_embeddings=question_embedding,
-        n_results=min(3, total_chunks),
+        n_results=min(10, total_chunks),
         include=[
             "documents",
             "metadatas",
@@ -454,6 +505,11 @@ def retrieve_documents(question):
             metadata = results["metadatas"][0][i]
             distance = results["distances"][0][i]
 
+            print("Distance:", round(distance, 4))
+            print("Page:", metadata.get("page"))
+            print("Text:", chunk[:150])
+            print("--------------------")
+
             if distance <= 0.65:
 
                 page_number = metadata.get("page", -1)
@@ -469,9 +525,8 @@ def retrieve_documents(question):
 
     return retrieved_chunks
 
-
 # --------------------------------------------------
-# 14. REWRITE FOLLOW-UP QUESTIONS
+# 20. REWRITE FOLLOW-UP QUESTIONS
 # --------------------------------------------------
 
 def rewrite_followup_question(question, history):
@@ -489,9 +544,14 @@ def rewrite_followup_question(question, history):
         )
 
     prompt = f"""
-Rewrite the latest question as a complete standalone question.
+You are a question rewriting assistant.
 
-Use the conversation history to understand it.
+Use the conversation history to understand
+the latest question.
+
+Rewrite the latest question as a complete,
+standalone question.
+
 Do not answer the question.
 Do not add new facts.
 Return only the rewritten question.
@@ -506,7 +566,7 @@ Latest question:
     try:
 
         response = ollama.chat(
-            model=MODEL_NAME,
+            model="qwen2.5:3b",
             messages=[
                 {
                     "role": "user",
@@ -520,46 +580,41 @@ Latest question:
         if rewritten_question:
             return rewritten_question
 
-    except Exception:
-        pass
+    except Exception as error:
+        print("Question rewrite error:", error)
 
     return question
 
 
 # --------------------------------------------------
-# 15. MOCK CRM CUSTOMER DATA
+# 21. MOCK CRM CUSTOMER DATA
 # --------------------------------------------------
 
 customers = {
-
     1: {
         "name": "Arun",
         "plan": "Basic",
         "email": "arun@example.com",
         "city": "Chennai"
     },
-
     2: {
         "name": "Priya",
         "plan": "Premium",
         "email": "priya@example.com",
         "city": "Bangalore"
     },
-
     3: {
         "name": "Rahul",
         "plan": "Standard",
         "email": "rahul@example.com",
         "city": "Mumbai"
     },
-
     4: {
         "name": "Divya",
         "plan": "Gold",
         "email": "divya@example.com",
         "city": "Chennai"
     },
-
     5: {
         "name": "Karthik",
         "plan": "Basic",
@@ -569,11 +624,14 @@ customers = {
 }
 
 
+# --------------------------------------------------
+# 22. CRM API
+# --------------------------------------------------
+
 @app.get("/customers/{customer_id}")
 def get_customer(customer_id: int):
 
     if customer_id not in customers:
-
         raise HTTPException(
             status_code=404,
             detail="Customer not found"
@@ -586,7 +644,7 @@ def get_customer(customer_id: int):
 
 
 # --------------------------------------------------
-# 16. CRM REQUEST SESSION WITH RETRIES
+# 23. CREATE REQUEST SESSION WITH RETRIES
 # --------------------------------------------------
 
 crm_session = requests.Session()
@@ -605,7 +663,7 @@ crm_session.mount("https://", adapter)
 
 
 # --------------------------------------------------
-# 17. CRM TOOL FUNCTION
+# 24. CRM TOOL FUNCTION
 # --------------------------------------------------
 
 def get_customer_details(customer_id):
@@ -622,7 +680,6 @@ def get_customer_details(customer_id):
         )
 
         if response.status_code == 404:
-
             return {
                 "error": "Customer not found. Check the customer ID."
             }
@@ -645,7 +702,7 @@ def get_customer_details(customer_id):
 
 
 # --------------------------------------------------
-# 18. OLLAMA TOOL DEFINITIONS
+# 25. OLLAMA TOOL DEFINITIONS
 # --------------------------------------------------
 
 crm_tool = {
@@ -658,7 +715,7 @@ crm_tool = {
             "properties": {
                 "customer_id": {
                     "type": "integer",
-                    "description": "Customer ID"
+                    "description": "The ID of the customer"
                 }
             },
             "required": ["customer_id"]
@@ -667,17 +724,17 @@ crm_tool = {
 }
 
 
-get_order_status_tool = {
+order_status_tool = {
     "type": "function",
     "function": {
         "name": "get_order_status",
-        "description": "Get the shipping and delivery status of an order.",
+        "description": "Get the status and delivery details of an order.",
         "parameters": {
             "type": "object",
             "properties": {
                 "order_id": {
                     "type": "integer",
-                    "description": "Order ID"
+                    "description": "The order ID"
                 }
             },
             "required": ["order_id"]
@@ -686,7 +743,7 @@ get_order_status_tool = {
 }
 
 
-get_customer_orders_tool = {
+customer_orders_tool = {
     "type": "function",
     "function": {
         "name": "get_customer_orders",
@@ -696,7 +753,7 @@ get_customer_orders_tool = {
             "properties": {
                 "customer_id": {
                     "type": "integer",
-                    "description": "Customer ID"
+                    "description": "The customer ID"
                 }
             },
             "required": ["customer_id"]
@@ -705,17 +762,18 @@ get_customer_orders_tool = {
 }
 
 
-# All available tools
-available_tools = [
+all_tools = [
     crm_tool,
-    get_order_status_tool,
-    get_customer_orders_tool
+    order_status_tool,
+    customer_orders_tool
 ]
 
 
 # --------------------------------------------------
-# 19. CHAT API
+# 26. CHAT API
 # --------------------------------------------------
+
+
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest):
@@ -724,7 +782,6 @@ def chat(request: ChatRequest):
     session_id = request.session_id.strip()
 
     if not question or not session_id:
-
         raise HTTPException(
             status_code=422,
             detail="Message and session ID cannot be empty"
@@ -740,6 +797,13 @@ def chat(request: ChatRequest):
 
     retrieved_chunks = retrieve_documents(search_question)
 
+    print("Retrieved chunks:", len(retrieved_chunks))
+
+    for chunk in retrieved_chunks:
+        print("Retrieved text:", chunk["text"][:200])
+        print("Source:", chunk["file"])
+        print("Page:", chunk["page"])
+
     context = ""
 
     for chunk in retrieved_chunks:
@@ -750,41 +814,26 @@ def chat(request: ChatRequest):
             f"Content: {chunk['text']}\n"
         )
 
+
     system_prompt = f"""
-You are a helpful company assistant connected to:
+You are a helpful assistant connected to three sources:
 
 1. Company documents
-2. Customer CRM
-3. PostgreSQL order database
+2. A customer CRM system
+3. A PostgreSQL order database
 
-TOOL RULES:
+Rules:
 
-1. For customer details such as name, plan, email or city,
-   use get_customer_details.
-
-2. For a question about one specific order's status,
-   shipping date or delivery status, use get_order_status.
-
-3. For a question asking for all orders belonging to a customer,
-   use get_customer_orders.
-
-4. Never write SQL or invent database results.
-   The database tools execute fixed, safe queries.
-
-5. Use the result returned by the tool to answer.
-   If a tool returns an error, explain it clearly.
-
-DOCUMENT RULES:
-
-1. For company policy and document questions, use the
-   document context below.
-
-2. Answer document questions only using the provided context.
-
-3. If the document context does not contain the answer,
+1. For customer details, use get_customer_details.
+2. For order status, use get_order_status.
+3. For all orders belonging to a customer, use get_customer_orders.
+4. Do not invent customer or order information.
+5. If a tool returns an error, explain it clearly.
+6. For company document questions, use only the document context.
+7. If the document context does not contain the answer,
    reply exactly: I don't know.
-
-4. Do not invent facts.
+8. Do not write or execute SQL yourself.
+9. Use the tools to retrieve database information.
 
 Document context:
 
@@ -807,14 +856,14 @@ Document context:
 
     try:
 
-        # Ask Ollama to answer or select a tool
+        # Ask Ollama to decide whether a tool is needed
         response = ollama.chat(
-            model=MODEL_NAME,
+            model="qwen2.5:3b",
             messages=messages,
-            tools=available_tools
+            tools=all_tools
         )
 
-        # Allow the model to call tools
+        # Allow multiple tool calls if needed
         tool_rounds = 0
 
         while response.message.tool_calls and tool_rounds < 3:
@@ -826,10 +875,6 @@ Document context:
                 tool_name = tool_call.function.name
                 arguments = tool_call.function.arguments
 
-                print("Tool selected:", tool_name)
-                print("Tool arguments:", arguments)
-
-                # Execute the selected tool
                 if tool_name == "get_customer_details":
 
                     tool_result = get_customer_details(
@@ -854,25 +899,26 @@ Document context:
                         "error": "Unknown tool requested."
                     }
 
-                # Send the result back to Ollama
                 messages.append({
                     "role": "tool",
                     "content": json.dumps(tool_result),
-                    "tool_name": tool_name
+                    "name": tool_name
                 })
 
-            # Ask Ollama to prepare the final answer
             response = ollama.chat(
-                model=MODEL_NAME,
+                model="qwen2.5:3b",
                 messages=messages,
-                tools=available_tools
+                tools=all_tools
             )
 
             tool_rounds += 1
 
         answer = response.message.content.strip()
 
-        # Save conversation history
+        if not answer:
+            answer = "I could not generate an answer. Please try again."
+
+        # Save conversation
         history.append({
             "role": "user",
             "content": question
@@ -910,4 +956,83 @@ Document context:
         raise HTTPException(
             status_code=503,
             detail="Could not process the chat request. Check Ollama, CRM and PostgreSQL."
+        )
+
+
+# --------------------------------------------------
+# 27. EMAIL DRAFT API
+# --------------------------------------------------
+
+@app.post("/draft-email")
+def draft_email(request: EmailDraftRequest):
+
+    session_id = request.session_id.strip()
+
+    history = chat_memory.get(session_id, [])
+
+    if not history:
+        raise HTTPException(
+            status_code=400,
+            detail="Please have a conversation before creating an email draft."
+        )
+
+    conversation_text = ""
+
+    for message in history:
+
+        conversation_text += (
+            message["role"] + ": " +
+            message["content"] + "\n"
+        )
+
+    tone = request.tone.lower()
+
+    if tone not in ["formal", "friendly"]:
+        tone = "formal"
+
+    prompt = f"""
+Create an email draft based on the conversation below.
+
+Tone: {tone}
+
+Return the result in this exact format:
+
+Subject: [email subject]
+
+Body:
+[email body]
+
+Do not send the email.
+Do not invent facts or commitments.
+Use placeholders if important information is missing.
+
+Conversation:
+{conversation_text}
+"""
+
+    try:
+
+        response = ollama.chat(
+            model="qwen2.5:3b",
+            messages=[
+                {
+                    "role": "user",
+                    "content": prompt
+                }
+            ]
+        )
+
+        draft = response.message.content.strip()
+
+        return {
+            "draft": draft
+        }
+
+    except Exception as error:
+
+        print("Email draft error:", error)
+
+        raise HTTPException(
+            status_code=503,
+            detail="Could not create the email draft. Check Ollama."
         )

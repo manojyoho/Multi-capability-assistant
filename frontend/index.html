@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Multi Capability Assistant</title>
+
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #f3f4f6;
+            margin: 0;
+            padding: 25px;
+        }
+
+        .container {
+            max-width: 850px;
+            margin: auto;
+            background: white;
+            padding: 25px;
+            border-radius: 12px;
+            box-shadow: 0 2px 10px #ddd;
+        }
+
+        h1 {
+            text-align: center;
+            color: #263b63;
+        }
+
+        .upload-area {
+            padding: 15px;
+            background: #f1f5f9;
+            border-radius: 8px;
+            margin-bottom: 20px;
+        }
+
+        button {
+            padding: 10px 16px;
+            border: none;
+            border-radius: 6px;
+            background: #315ca8;
+            color: white;
+            cursor: pointer;
+            margin: 5px 3px;
+        }
+
+        button:disabled {
+            background: #999;
+            cursor: not-allowed;
+        }
+
+        input, textarea, select {
+            box-sizing: border-box;
+            padding: 12px;
+            border: 1px solid #ccc;
+            border-radius: 6px;
+            font-size: 15px;
+        }
+
+        #messageInput {
+            width: 78%;
+        }
+
+        #messages {
+            min-height: 250px;
+            max-height: 450px;
+            overflow-y: auto;
+            border: 1px solid #ddd;
+            padding: 15px;
+            border-radius: 8px;
+            margin-bottom: 15px;
+        }
+
+        .message {
+            padding: 12px;
+            margin: 10px 0;
+            border-radius: 8px;
+            white-space: pre-wrap;
+        }
+
+        .user {
+            background: #e0edff;
+            text-align: right;
+        }
+
+        .assistant {
+            background: #edf7ed;
+        }
+
+        .sources {
+            font-size: 13px;
+            color: #555;
+            margin-top: 8px;
+        }
+
+        #status {
+            color: #555;
+            margin: 10px 0;
+        }
+
+        #error {
+            color: #b42318;
+            margin: 10px 0;
+        }
+
+        #emailDraft {
+            width: 100%;
+            min-height: 220px;
+            margin-top: 10px;
+            resize: vertical;
+        }
+
+        .email-area {
+            margin-top: 25px;
+            padding-top: 15px;
+            border-top: 1px solid #ddd;
+        }
+
+        .small-text {
+            color: #666;
+            font-size: 13px;
+        }
+    </style>
+</head>
+
+<body>
+
+<div class="container">
+
+    <h1>Multi Capability Assistant</h1>
+
+    <!-- Document Upload -->
+    <div class="upload-area">
+
+        <h3>Upload a Document</h3>
+
+        <input
+            type="file"
+            id="fileInput"
+            accept=".pdf,.docx"
+        >
+
+        <button onclick="uploadDocument()">
+            Upload Document
+        </button>
+
+        <p id="uploadStatus" class="small-text"></p>
+
+    </div>
+
+    <!-- Chat Assistant -->
+    <h3>Chat Assistant</h3>
+
+    <div id="messages"></div>
+
+    <input
+        type="text"
+        id="messageInput"
+        placeholder="Type your message..."
+        onkeydown="if(event.key === 'Enter') sendMessage()"
+    >
+
+    <button id="sendButton" onclick="sendMessage()">
+        Send
+    </button>
+
+    <p id="status"></p>
+    <p id="error"></p>
+
+    <!-- Email Draft -->
+    <div class="email-area">
+
+        <h3>Email Draft</h3>
+
+        <label for="tone">Choose email tone:</label>
+
+        <select id="tone">
+            <option value="formal">Formal</option>
+            <option value="friendly">Friendly</option>
+        </select>
+
+        <br><br>
+
+        <button id="draftButton" onclick="draftEmail()">
+            Draft Email
+        </button>
+
+        <textarea
+            id="emailDraft"
+            placeholder="Your email draft will appear here..."
+        ></textarea>
+
+        <p id="emailStatus" class="small-text"></p>
+
+    </div>
+
+</div>
+
+<script>
+
+    // FastAPI address
+    const API_URL = window.location.origin;
+
+    // Session ID for this browser page
+    const sessionId = "web-session-" + Date.now();
+
+
+    // Add messages to the chat screen
+    function addMessage(role, text, sources = []) {
+
+        const messages = document.getElementById("messages");
+
+        const messageDiv = document.createElement("div");
+
+        messageDiv.className = "message " + role;
+
+        const heading = document.createElement("strong");
+
+        heading.textContent =
+            role === "user" ? "You" : "Assistant";
+
+        const content = document.createElement("p");
+
+        content.textContent = text;
+
+        messageDiv.appendChild(heading);
+        messageDiv.appendChild(content);
+
+        // Display document sources
+        if (sources.length > 0) {
+
+            const sourceDiv = document.createElement("div");
+
+            sourceDiv.className = "sources";
+
+            sourceDiv.textContent = "Sources: " +
+                sources.map(source => {
+
+                    return source.file +
+                        (source.page !== null && source.page !== undefined
+                            ? " (Page " + source.page + ")"
+                            : "");
+
+                }).join(", ");
+
+            messageDiv.appendChild(sourceDiv);
+        }
+
+        messages.appendChild(messageDiv);
+
+        messages.scrollTop = messages.scrollHeight;
+    }
+
+
+    // Upload PDF or DOCX document
+    async function uploadDocument() {
+
+        const fileInput = document.getElementById("fileInput");
+        const uploadStatus = document.getElementById("uploadStatus");
+
+        const file = fileInput.files[0];
+
+        if (!file) {
+
+            uploadStatus.textContent =
+                "Please select a PDF or DOCX file.";
+
+            return;
+        }
+
+        const formData = new FormData();
+
+        formData.append("file", file);
+
+        uploadStatus.textContent = "Uploading document...";
+
+        try {
+
+            const response = await fetch(
+                API_URL + "/documents",
+                {
+                    method: "POST",
+                    body: formData
+                }
+            );
+
+            const result = await response.json();
+
+            if (!response.ok) {
+
+                throw new Error(
+                    result.detail || "Upload failed."
+                );
+            }
+
+            uploadStatus.textContent =
+                "Document uploaded successfully. Chunks: " +
+                result.chunks;
+
+            fileInput.value = "";
+
+        } catch (error) {
+
+            uploadStatus.textContent =
+                "Upload error: " + error.message;
+        }
+    }
+
+
+    // Send a chat message
+    async function sendMessage() {
+
+        const input = document.getElementById("messageInput");
+        const status = document.getElementById("status");
+        const error = document.getElementById("error");
+        const sendButton = document.getElementById("sendButton");
+
+        const message = input.value.trim();
+
+        if (!message) {
+            return;
+        }
+
+        addMessage("user", message);
+
+        input.value = "";
+
+        error.textContent = "";
+        status.textContent = "Assistant is thinking...";
+
+        sendButton.disabled = true;
+
+        try {
+
+            const response = await fetch(
+                API_URL + "/chat",
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({
+                        message: message,
+                        session_id: sessionId
+                    })
+                }
+            );
+
+            const result = await response.json();
+
+            if (!response.ok) {
+
+                throw new Error(
+                    result.detail || "Chat request failed."
+                );
+            }
+
+            addMessage(
+                "assistant",
+                result.answer,
+                result.sources || []
+            );
+
+            status.textContent = "";
+
+        } catch (err) {
+
+            error.textContent =
+                "Sorry, something went wrong: " + err.message;
+
+            status.textContent = "";
+
+        } finally {
+
+            sendButton.disabled = false;
+            input.focus();
+        }
+    }
+
+
+    // Generate an email draft
+    async function draftEmail() {
+
+        const button = document.getElementById("draftButton");
+
+        const tone = document.getElementById("tone").value;
+
+        const emailDraft = document.getElementById("emailDraft");
+
+        const emailStatus = document.getElementById("emailStatus");
+
+        button.disabled = true;
+
+        emailStatus.textContent =
+            "Generating email draft...";
+
+        emailDraft.value = "";
+
+        try {
+
+            const response = await fetch(
+                API_URL + "/draft-email",
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({
+                        session_id: sessionId,
+                        tone: tone
+                    })
+                }
+            );
+
+            const result = await response.json();
+
+            // Display backend response in browser console
+            console.log("Backend email response:", result);
+
+            if (!response.ok) {
+
+                throw new Error(
+                    result.detail || "Email draft failed."
+                );
+            }
+
+            // Backend returns {"draft": "..."}
+            if (!result.draft) {
+
+                throw new Error(
+                    "The backend did not return an email draft."
+                );
+            }
+
+            // Display complete email in textarea
+            emailDraft.value = result.draft;
+
+            emailStatus.textContent =
+                "Email draft generated successfully. It has not been sent.";
+
+        } catch (error) {
+
+            emailStatus.textContent =
+                "Could not generate draft: " + error.message;
+
+        } finally {
+
+            button.disabled = false;
+        }
+    }
+
+</script>
+
+</body>
+</html>
